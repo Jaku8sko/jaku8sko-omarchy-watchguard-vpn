@@ -3,8 +3,9 @@ import QtQuick.Layouts
 import Quickshell
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 
-// Management panel for user-name.watchguard-vpn.
+// Management panel for jaku8sko.watchguard-vpn.
 //
 // Import an .ovpn profile, edit the (non-secret) username, and
 // connect/disconnect through NetworkManager. There is deliberately NO
@@ -13,7 +14,10 @@ import qs.Commons
 // AuthPoint "p" answer directly.
 Panel {
   id: root
-  moduleName: "user-name.watchguard-vpn"
+  moduleName: "jaku8sko.watchguard-vpn"
+  ipcTarget: "jaku8sko.watchguard-vpn"
+  // BarWidget owns the single ShellIpc handler for this target.
+  manageIpc: false
 
   property var anchorItem: null
   property var hostWidget: null
@@ -34,12 +38,13 @@ Panel {
     }
   }
   readonly property color stateColor: {
-    if (root.vpnState === "connected") return bar ? bar.foreground : Color.foreground
-    if (root.vpnState === "failed") return bar ? bar.urgent : Color.urgent
-    if (root.vpnState === "connecting") return bar ? bar.accent : Color.accent
+    if (root.vpnState === "connected") return bar ? bar.foreground : Commons.Color.foreground
+    if (root.vpnState === "failed") return bar ? bar.urgent : Commons.Color.urgent
+    // PluginBarApi (third-party bar facade) has no `accent` — use theme Commons.Color.accent.
+    if (root.vpnState === "connecting") return Commons.Color.accent
     return root.dim
   }
-  readonly property color contentForeground: bar ? bar.foreground : Color.foreground
+  readonly property color contentForeground: bar ? bar.foreground : Commons.Color.foreground
   readonly property string contentFontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color dim: Qt.darker(root.contentForeground, 1.4)
 
@@ -52,12 +57,21 @@ Panel {
     return false
   }
 
-  function seedUsername() {
-    if (service && !usernameField.activeFocus)
-      usernameField.text = service.username || ""
+  property string lastSeededUsername: ""
+
+  function seedUsername(force) {
+    if (!service) return
+    if (!force) {
+      if (usernameField.activeFocus) return
+      // Don't clobber text the user typed but hasn't saved yet.
+      if (usernameField.text !== root.lastSeededUsername) return
+    }
+    var next = service.username || ""
+    if (usernameField.text !== next) usernameField.text = next
+    root.lastSeededUsername = next
   }
 
-  onOpenedChanged: if (opened) seedUsername()
+  onOpenedChanged: if (opened) seedUsername(true)
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
@@ -73,7 +87,7 @@ Panel {
 
   Connections {
     target: root.service
-    function onUsernameChanged() { root.seedUsername() }
+    function onUsernameChanged() { root.seedUsername(false) }
   }
 
   KeyboardPanel {
@@ -89,6 +103,9 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      // Required by PanelKeyCatcher when an inline editor has focus: without
+      // it Keys.BeforeItem eats c/d/i/r/x/h/j/k/l and Return before TextField.
+      blocked: usernameField.activeFocus
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
@@ -125,23 +142,29 @@ Panel {
             fontFamily: root.contentFontFamily
           }
 
-          // Status / error lines. Auth output is never shown: services only
-          // surface exit codes plus elided, secret-free diagnostics.
+          // Status / error lines. Errors always win over stale status text;
+          // auth output is never shown (only elided, secret-free diagnostics).
           Text {
-            visible: service && (service.actionStatus !== "" || service.lastError !== "")
+            id: statusLine
+            visible: service && (service.lastError !== "" || service.actionStatus !== "")
             width: parent.width
-            text: service ? (service.actionStatus !== "" ? service.actionStatus : service.lastError) : ""
-            color: service && service.lastError !== "" && service.actionStatus === ""
-              ? (bar ? bar.urgent : Color.urgent) : root.stateColor
+            text: service ? (service.lastError !== "" ? service.lastError : service.actionStatus) : ""
+            textFormat: Text.PlainText
+            color: service && service.lastError !== ""
+              ? (bar ? bar.urgent : Commons.Color.urgent) : root.dim
             font.family: root.contentFontFamily
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.WordWrap
           }
 
+          // Keep space reserved (fade opacity, not `visible`) so background
+          // activity never changes the column's implicitHeight.
           Text {
-            visible: service && service.busy
+            id: workingLine
             width: parent.width
             text: "Working…"
+            textFormat: Text.PlainText
+            opacity: service && service.busy ? 1 : 0
             color: root.dim
             font.family: root.contentFontFamily
             font.pixelSize: Style.font.caption
@@ -205,7 +228,7 @@ Panel {
                 text: modelData.name
                 foreground: root.contentForeground
                 fontFamily: root.contentFontFamily
-                onClicked: if (root.service) root.service.adoptConnection(modelData.name)
+                onClicked: if (root.service) root.service.adoptConnection(modelData.name, modelData.uuid)
               }
             }
           }
@@ -251,8 +274,9 @@ Panel {
                   ? "Password is requested every connect — never stored."
                   : "Password mode needs repair — re-apply always-ask below.")
                 : ""
+              textFormat: Text.PlainText
               color: service && !service.hasPasswordFlags2
-                ? (bar ? bar.urgent : Color.urgent) : root.dim
+                ? (bar ? bar.urgent : Commons.Color.urgent) : root.dim
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
@@ -260,8 +284,9 @@ Panel {
             Text {
               visible: service && service.duplicateWarning
               width: parent.width
-              text: "Several profiles share this name — the most recently used one is managed (pinned by ID). Consider removing the spare."
-              color: bar ? bar.urgent : Color.urgent
+              text: "Several profiles share this name — a single profile is pinned and managed by ID. Consider removing the spare."
+              textFormat: Text.PlainText
+              color: bar ? bar.urgent : Commons.Color.urgent
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap

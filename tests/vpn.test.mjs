@@ -1,4 +1,4 @@
-// Tests for user-name.watchguard-vpn pure logic.
+// Tests for jaku8sko.watchguard-vpn pure logic.
 //
 //   node tests/vpn.test.mjs
 //
@@ -19,7 +19,8 @@ const EXPORTS = [
   "depsCheckArgv", "importArgv", "setUsernameArgv", "setPasswordFlagsArgv",
   "showVpnArgv", "listArgv", "activeArgv", "downArgv", "deleteArgv",
   "connectTerminalCommand", "connectTerminalArgv",
-  "parseConnectionList", "detectImported", "parseImportStdout",
+  "parseConnectionList", "sameStringSet", "sameConnectionList",
+  "detectImported", "parseImportStdout",
   "parseVpnShow", "hasPasswordFlags2", "settingsPick",
   "stateFor", "stateForUuid", "findByName", "resolveTarget",
   "classifyError", "errorMessage", "elideStatus",
@@ -180,6 +181,41 @@ group("duplicate names resolve to one UUID");
   t("flags by uuid", Vpn.setPasswordFlagsArgv("uuid-new")[3] === "uuid-new");
   const upCmd = Vpn.connectTerminalCommand("uuid-new");
   t("connect addresses uuid", upCmd.includes("uuid-new") && upCmd.includes("--ask"));
+}
+
+group("nmcli terse escaping and poll diff guards");
+{
+  // Real `nmcli -t` escapes ":" as "\:" and "\" as "\\".
+  const rows = [
+    "my\\:corp\\:vpn:uuid-a:vpn:1797969000",
+    "back\\\\slash:uuid-b:vpn:",
+    "plain:uuid-c:vpn:0",
+  ].join("\n") + "\n";
+  const list = Vpn.parseConnectionList(rows);
+  t("escaped colons unescaped to real name",
+    list.length === 3 && list[0].name === "my:corp:vpn" && list[0].uuid === "uuid-a" && list[0].timestamp === 1797969000);
+  t("escaped backslash unescaped and empty timestamp tolerated",
+    list[1].name === "back\\slash" && list[1].timestamp === 0);
+  t("raw colons in 3-field input still supported",
+    Vpn.parseConnectionList("my:corp:uuid-d:vpn")[0].name === "my:corp");
+
+  t("sameStringSet ignores order", Vpn.sameStringSet(["u1", "u2"], ["u2", "u1"]));
+  t("sameStringSet detects change", !Vpn.sameStringSet(["u1"], ["u1", "u2"]));
+  t("sameStringSet detects swap", !Vpn.sameStringSet(["u1", "u1"], ["u1", "u2"]));
+
+  const a = [{ name: "c", uuid: "u1", type: "vpn", timestamp: 1 }];
+  const b = [{ name: "c", uuid: "u1", type: "vpn", timestamp: 999 }];
+  t("sameConnectionList ignores timestamp (no Repeater churn)", Vpn.sameConnectionList(a, b));
+  t("sameConnectionList notices new entry",
+    !Vpn.sameConnectionList(a, a.concat([{ name: "d", uuid: "u2", type: "vpn" }])));
+
+  // stateForUuid with explicit connecting flag and UUID pinning.
+  t("stateForUuid connecting flag", Vpn.stateForUuid(true, "u1", [], "", true) === "connecting");
+  t("stateForUuid connected beats error", Vpn.stateForUuid(true, "u1", ["u1"], "failed", false) === "connected");
+  t("stateForUuid empty uuid with name is missing (not failed)",
+    Vpn.stateForUuid(true, "", [], "not-found", false) === "missing");
+  t("plugin-missing beats broad not-found",
+    Vpn.classifyError("Error: openvpn plugin is not installed (not found)", 4) === "plugin-missing");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

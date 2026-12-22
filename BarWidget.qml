@@ -1,24 +1,23 @@
 import QtQuick
-import Quickshell
-import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 
-// Bar widget for user-name.watchguard-vpn: compact VPN state pill.
+// Bar widget for jaku8sko.watchguard-vpn: compact VPN state pill.
 // Click toggles the management panel; middle/right click refreshes state.
-// The headless Service.qml singleton (same plugin, kind "service") owns all
-// nmcli traffic; this widget only reads its properties.
+// The Service.qml singleton (same plugin, kind "service") owns all nmcli
+// traffic; this widget only reads its properties.
 BarWidget {
   id: root
-  moduleName: "user-name.watchguard-vpn"
+  moduleName: "jaku8sko.watchguard-vpn"
 
-  readonly property var service: bar && bar.shell ? bar.shell.serviceFor("user-name.watchguard-vpn") : null
+  readonly property var service: bar && bar.shell ? bar.shell.serviceFor("jaku8sko.watchguard-vpn") : null
 
   readonly property string vpnState: service ? service.vpnState : "missing"
   readonly property string connName: service ? service.connectionName : setting("connectionName", "")
   readonly property string stateLabel: {
-    if (!service) return "VPN …"
-    if (!service.installed) return "VPN setup"
+    if (!service) return "VPN…"
+    if (service.depsChecked && !service.installed) return "VPN setup"
     switch (root.vpnState) {
     case "connected": return "VPN on"
     case "connecting": return "VPN…"
@@ -29,38 +28,102 @@ BarWidget {
   }
   readonly property string glyph: "󰖂"
   readonly property color glyphColor: {
-    if (!service || !bar) return Color.foreground
+    if (!service || !bar) return Commons.Color.foreground
     if (root.vpnState === "connected") return bar.foreground
     if (root.vpnState === "failed") return bar.urgent
     return Qt.darker(bar.foreground, 1.55)
   }
   readonly property string tooltip: {
     if (!service) return "WatchGuard VPN is loading"
-    if (!service.installed) return "OpenVPN support is not installed — open to install"
+    if (service.depsChecked && !service.installed) return "OpenVPN support is not installed — open to install"
     if (root.connName === "") return "No VPN profile — open to import an .ovpn file"
-    var tip = root.connName + ": " + root.vpnState
+    let tip = root.connName + ": " + root.vpnState
     if (service.lastError !== "") tip += "\n" + service.lastError
     else if (service.hasPasswordFlags2) tip += "\nPassword is requested every connect (never stored)"
+    else if (service.connectionUuid !== "") tip += "\nAlways-ask password is off — open panel to repair"
     return tip
+  }
+
+  // Constant horizontal footprint: measured once against every possible
+  // state label so state changes never resize the widget, push neighbours
+  // around, or shift an open panel's anchor.
+  readonly property real glyphSlotWidth: Math.ceil(glyphMetrics.width)
+  readonly property real labelSlotWidth: Math.ceil(Math.max(
+    labelMetricsOff.width,
+    labelMetricsOn.width,
+    labelMetricsConnecting.width,
+    labelMetricsFailed.width,
+    labelMetricsSetup.width
+  ))
+  readonly property real pillFixedWidth: glyphSlotWidth + Style.space(6)
+    + labelSlotWidth + button.scaledHorizontalMargin * 2
+
+  TextMetrics {
+    id: glyphMetrics
+    text: root.glyph
+    font.family: button.fontFamily
+    font.pixelSize: button.fontSize
+  }
+  TextMetrics {
+    id: labelMetricsOff
+    text: "VPN off"
+    font.family: button.fontFamily
+    font.pixelSize: button.fontSize
+  }
+  TextMetrics {
+    id: labelMetricsOn
+    text: "VPN on"
+    font.family: button.fontFamily
+    font.pixelSize: button.fontSize
+  }
+  TextMetrics {
+    id: labelMetricsConnecting
+    text: "VPN…"
+    font.family: button.fontFamily
+    font.pixelSize: button.fontSize
+  }
+  TextMetrics {
+    id: labelMetricsFailed
+    text: "VPN failed"
+    font.family: button.fontFamily
+    font.pixelSize: button.fontSize
+  }
+  TextMetrics {
+    id: labelMetricsSetup
+    text: "VPN setup"
+    font.family: button.fontFamily
+    font.pixelSize: button.fontSize
   }
 
   function open() { if (panelLoader.item) panelLoader.item.open() }
   function close() { if (panelLoader.item) panelLoader.item.close() }
+  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
   function togglePanel() { if (panelLoader.item) panelLoader.item.toggle() }
-  function doRefreshLocal() { if (root.service) root.service.refresh() }
+  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+
+  function doRefreshLocal() { if (root.service) root.service.refresh(true) }
 
   // Persist the managed connection name inline on this widget's shell.json
   // entry (the sanctioned settings store). Only the name — never secrets.
+  property string lastAppliedSettingName: ""
+  property bool settingsSynced: false
+
   function persistConnectionName(name) {
     if (!root.bar || !root.bar.shell || typeof root.bar.shell.updateEntryInline !== "function") return
-    var entry = { id: root.moduleName }
-    for (var key in settings) if (key !== "id") entry[key] = settings[key]
+    const entry = { id: root.moduleName }
+    for (let key in settings) if (key !== "id") entry[key] = settings[key]
     entry.connectionName = String(name || "")
     root.bar.shell.updateEntryInline(root.moduleName, entry)
   }
 
+  function persistFromService(name) {
+    let clean = String(name || "")
+    root.lastAppliedSettingName = clean
+    root.persistConnectionName(clean)
+  }
+
   function injectPanel() {
-    var target = panelLoader.item
+    const target = panelLoader.item
     if (!target) return
     if ("bar" in target) target.bar = root.bar
     if ("settings" in target) target.settings = root.settings
@@ -69,34 +132,47 @@ BarWidget {
     if ("vpnService" in target) target.vpnService = root.service
   }
 
-  // Widget settings (shell.json bar entry) are the authority for which
-  // connection this widget manages. Push them into a fresh service after
-  // every (re)load; the service alone cannot recover the name because the
-  // host injects it with empty settings on hot-reload.
-  function syncServiceName() {
+  // Widget settings (shell.json bar entry) are the authority on load and when
+  // the user edits them; service-side changes (Import, IPC adopt) flow back
+  // through connectionChanged -> updateEntryInline and update
+  // lastAppliedSettingName first, so echoes never restart or reset the service.
+  function syncService() {
     if (!root.service) return
-    var want = root.setting("connectionName", "")
-    if (want !== "" && want !== root.service.connectionName)
-      root.service.adoptConnection(want)
-    else if (want === "")
-      root.service.initFromSettings()
-    else
-      root.service.refresh()
+    const want = String(root.setting("connectionName", "") || "")
+    root.service.settings = ({
+      "connectionName": want,
+      "refreshIntervalSec": root.setting("refreshIntervalSec", 5)
+    })
+    if (!root.settingsSynced || want !== root.lastAppliedSettingName) {
+      root.settingsSynced = true
+      root.lastAppliedSettingName = want
+      if (want !== root.service.connectionName) {
+        if (want !== "") root.service.adoptConnection(want)
+        else root.service.initFromSettings()
+      } else {
+        root.service.refresh(false)
+      }
+    }
   }
 
   onServiceChanged: {
-    if (root.service) {
-      root.syncServiceName()
-      root.service.connectionChanged.connect(persistFromService)
-    }
-    injectPanel()
+    root.syncService()
+    root.injectPanel()
   }
-  function persistFromService(name) { root.persistConnectionName(name) }
-
-  onBarChanged: { root.syncServiceName(); injectPanel() }
+  onBarChanged: {
+    root.syncService()
+    root.injectPanel()
+  }
   onSettingsChanged: {
-    root.syncServiceName()
-    injectPanel()
+    root.syncService()
+    root.injectPanel()
+  }
+
+  // Declarative Connections tears down automatically if service changes,
+  // avoiding stacked manual signal handlers.
+  Connections {
+    target: root.service
+    function onConnectionChanged(name) { root.persistFromService(name) }
   }
 
   implicitWidth: button.implicitWidth
@@ -113,12 +189,12 @@ BarWidget {
     }
   }
 
-  IpcHandler {
-    target: "user-name.watchguard-vpn"
+  Commons.ShellIpc {
+    target: "jaku8sko.watchguard-vpn"
 
     function status(): string {
       if (!root.service) return "WatchGuard VPN service is not running"
-      var lines = ["connection: " + (root.connName || "(none)"),
+      const lines = ["connection: " + (root.connName || "(none)"),
         "state: " + root.vpnState,
         "username: " + (root.service.username || "(unset)"),
         "always-ask password: " + (root.service.hasPasswordFlags2 ? "yes" : "no")]
@@ -133,7 +209,7 @@ BarWidget {
     function toggle(): void { root.togglePanel() }
     function refresh(): string {
       if (!root.service) return "service_unavailable"
-      root.broadcast("doRefreshLocal")
+      root.service.refresh(true)
       return "ok"
     }
     function connect(): string {
@@ -159,64 +235,82 @@ BarWidget {
     bar: root.bar
     labelVisible: false
     hasVisualContent: true
-    fixedWidth: root.vertical ? -1 : horizontalContent.implicitWidth + scaledHorizontalMargin * 2
+    fixedWidth: root.vertical ? -1 : root.pillFixedWidth
     fixedHeight: root.vertical ? Style.bar.iconSlot * 2 : -1
     horizontalMargin: 8.5
     tooltipText: root.tooltip
     active: root.vpnState === "connected"
     onPressed: function(b) {
       if (b === Qt.MiddleButton || b === Qt.RightButton) {
-        root.broadcast("doRefreshLocal")
+        root.doRefreshLocal()
         return
       }
       root.togglePanel()
     }
 
-    Row {
-      id: horizontalContent
+    // Anchored directly (no Row positioner): glyph position and label slot
+    // never lag a frame behind text changes or drift when labels resize.
+    Text {
+      id: glyphText
       visible: !root.vertical
-      anchors.centerIn: parent
-      spacing: Style.space(5)
-
-      Text {
-        anchors.verticalCenter: parent.verticalCenter
-        text: root.glyph
-        color: root.glyphColor
-        font.family: button.fontFamily
-        font.pixelSize: button.fontSize
-      }
-      Text {
-        text: root.stateLabel
-        color: button.foreground
-        font.family: button.fontFamily
-        font.pixelSize: button.fontSize
-        renderType: Text.NativeRendering
-      }
+      x: button.scaledHorizontalMargin
+      anchors.verticalCenter: parent.verticalCenter
+      width: root.glyphSlotWidth
+      height: root.glyphSlotWidth
+      text: root.glyph
+      textFormat: Text.PlainText
+      color: root.glyphColor
+      font.family: button.fontFamily
+      font.pixelSize: button.fontSize
+      horizontalAlignment: Text.AlignHCenter
+      verticalAlignment: Text.AlignVCenter
+    }
+    Text {
+      id: stateLabelText
+      visible: !root.vertical
+      anchors.left: glyphText.right
+      anchors.leftMargin: Style.space(6)
+      width: root.labelSlotWidth
+      anchors.verticalCenter: parent.verticalCenter
+      text: root.stateLabel
+      textFormat: Text.PlainText
+      color: button.foreground
+      font.family: button.fontFamily
+      font.pixelSize: button.fontSize
+      horizontalAlignment: Text.AlignLeft
+      verticalAlignment: Text.AlignVCenter
+      renderType: Text.NativeRendering
     }
 
-    Column {
+    Text {
+      id: glyphTextVertical
       visible: root.vertical
-      anchors.fill: parent
-      Text {
-        width: button.width
-        height: Style.bar.iconSlot
-        text: root.glyph
-        color: root.glyphColor
-        font.family: button.fontFamily
-        font.pixelSize: button.fontSize
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-      }
-      Text {
-        width: button.width
-        height: Style.bar.iconSlot
-        text: root.vpnState === "connected" ? "on" : "off"
-        color: button.foreground
-        font.family: button.fontFamily
-        font.pixelSize: Style.font.caption
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-      }
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: Style.bar.iconSlot
+      text: root.glyph
+      textFormat: Text.PlainText
+      color: root.glyphColor
+      font.family: button.fontFamily
+      font.pixelSize: button.fontSize
+      horizontalAlignment: Text.AlignHCenter
+      verticalAlignment: Text.AlignVCenter
+    }
+    Text {
+      id: stateTextVertical
+      visible: root.vertical
+      anchors.top: glyphTextVertical.bottom
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: Style.bar.iconSlot
+      text: root.vpnState === "connected" ? "on" : "off"
+      textFormat: Text.PlainText
+      color: button.foreground
+      font.family: button.fontFamily
+      font.pixelSize: Style.font.caption
+      horizontalAlignment: Text.AlignHCenter
+      verticalAlignment: Text.AlignVCenter
     }
   }
 }

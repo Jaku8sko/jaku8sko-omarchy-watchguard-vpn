@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "user-name.watchguard-vpn",
+  "id": "jaku8sko.watchguard-vpn",
   "name": "WatchGuard VPN",
-  "version": "0.1.0",
-  "author": "user-name",
+  "version": "0.1.1",
+  "author": "jaku8sko",
   "license": "MIT",
   "description": "Import and manage OpenVPN profiles (WatchGuard Firebox SSL VPN with AuthPoint MFA) through NetworkManager. Password is always requested, never stored.",
   "kinds": ["service", "bar-widget"],

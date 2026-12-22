@@ -8,16 +8,16 @@
   "setup.network.watchguard-vpn.open": {
     "icon": "󰖂",
     "label": "Open VPN Panel",
-    "action": "omarchy-shell shell toggle user-name.watchguard-vpn '{}'"
+    "action": "omarchy-shell shell toggle jaku8sko.watchguard-vpn '{}'"
   },
   "setup.network.watchguard-vpn.connect": {
     "icon": "󰈹",
     "label": "Connect",
-    "action": "omarchy-shell user-name.watchguard-vpn connect"
+    "action": "omarchy-shell jaku8sko.watchguard-vpn connect"
   },
   "setup.network.watchguard-vpn.disconnect": {
     "icon": "󰒃",
     "label": "Disconnect",
-    "action": "omarchy-shell user-name.watchguard-vpn disconnect"
+    "action": "omarchy-shell jaku8sko.watchguard-vpn disconnect"
   },
 }

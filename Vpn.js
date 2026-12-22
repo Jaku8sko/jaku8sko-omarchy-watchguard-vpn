@@ -1,4 +1,4 @@
-// Vpn.js — pure OpenVPN/NetworkManager logic for user-name.watchguard-vpn.
+// Vpn.js — pure OpenVPN/NetworkManager logic for jaku8sko.watchguard-vpn.
 //
 // Deliberately free of QML imports so it runs under plain node for tests:
 //   node tests/vpn.test.mjs
@@ -95,30 +95,84 @@ function connectTerminalArgv(connection) {
 
 // --- parsers ---
 
+// Split nmcli -t lines on unescaped ":" only. nmcli escapes "\" as "\\" and
+// ":" as "\:", so escaped separators belong to the field, not to the format.
+function splitTerseLine(line) {
+  var parts = [];
+  var cur = "";
+  for (var i = 0; i < line.length; i++) {
+    var ch = line[i];
+    if (ch === "\\" && i + 1 < line.length) {
+      cur += ch + line[i + 1];
+      i++;
+    } else if (ch === ":") {
+      parts.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function unescapeTerse(value) {
+  return String(value).replace(/\\([:\\])/g, "$1");
+}
+
 function parseConnectionList(raw) {
-  // nmcli -t prints NAME:UUID:TYPE[:TIMESTAMP] lines; names may contain ":"
-  // so split from the right (UUID has no colons, TYPE none, TIMESTAMP digits).
-  // Three-field lines (no TIMESTAMP) are accepted with timestamp 0.
+  // nmcli -t prints NAME:UUID:TYPE:TIMESTAMP lines with \: and \\ escapes.
+  // Split on unescaped ":" from the right so both real nmcli escaping and
+  // plain three-field lines (raw ":" in NAME, timestamp 0) parse correctly.
   var out = [];
   var lines = String(raw || "").split("\n");
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i].replace(/\r$/, "");
     if (line.trim() === "") continue;
-    var parts = line.split(":");
+    var parts = splitTerseLine(line);
     if (parts.length < 3) continue;
     var entry = { name: "", uuid: "", type: "", timestamp: 0 };
     var tail = parts[parts.length - 1];
-    if (/^\d+$/.test(tail) && parts.length >= 4) {
-      entry.timestamp = parseInt(tail, 10);
+    if (parts.length >= 4 && (/^\d+$/.test(tail) || tail === "")) {
+      entry.timestamp = tail === "" ? 0 : parseInt(tail, 10);
       parts.pop();
     }
-    entry.type = parts.pop();
-    entry.uuid = parts.pop();
-    entry.name = parts.join(":");
+    entry.type = unescapeTerse(parts.pop());
+    entry.uuid = unescapeTerse(parts.pop());
+    entry.name = unescapeTerse(parts.join(":"));
     if (entry.uuid === "" || entry.type === "") continue;
     out.push(entry);
   }
   return out;
+}
+
+// Order-insensitive equality for string lists (active UUID sets).
+function sameStringSet(a, b) {
+  var x = a || [], y = b || [];
+  if (x.length !== y.length) return false;
+  var counts = {};
+  for (var i = 0; i < x.length; i++) {
+    var k = String(x[i]);
+    counts[k] = (counts[k] || 0) + 1;
+  }
+  for (var j = 0; j < y.length; j++) {
+    var key = String(y[j]);
+    if (!counts[key]) return false;
+    counts[key]--;
+  }
+  return true;
+}
+
+// Equality for list display entries (Repeater churn guard). Timestamps are
+// deliberately ignored so a profile being activated doesn't rebuild buttons.
+function sameConnectionList(a, b) {
+  var x = a || [], y = b || [];
+  if (x.length !== y.length) return false;
+  for (var i = 0; i < x.length; i++) {
+    var p = x[i] || {}, q = y[i] || {};
+    if (p.name !== q.name || p.uuid !== q.uuid || p.type !== q.type) return false;
+  }
+  return true;
 }
 
 function detectImported(before, after) {
@@ -172,8 +226,8 @@ function hasPasswordFlags2(data) {
   return String((data || {})["password-flags"] || "").trim() === "2";
 }
 
-// Only username + connectionName may persist. Anything resembling a secret
-// key is dropped; callers pass the whole settings object through this.
+// Only connectionName may persist (username lives in NetworkManager, and
+// passwords are never stored). Anything else in settings is dropped.
 function settingsPick(settings) {
   var s = settings || {};
   var out = {};
@@ -225,10 +279,10 @@ function stateFor(connectionName, activeNames, lastErrorKey) {
 // UUID-pinned variant used by the live service: with duplicate names a
 // name-based "connected" check is ambiguous, so the service tracks the
 // resolved UUID and the active UUID set instead.
-function stateForUuid(hasTarget, uuid, activeUuids, lastErrorKey) {
-  if (!hasTarget) return "missing";
+function stateForUuid(hasTarget, uuid, activeUuids, lastErrorKey, connecting) {
+  if (!hasTarget || !uuid) return "missing";
   if ((activeUuids || []).indexOf(uuid) !== -1) return "connected";
-  if (lastErrorKey === "connecting") return "connecting";
+  if (connecting || lastErrorKey === "connecting") return "connecting";
   if (lastErrorKey && lastErrorKey !== "") return "failed";
   return "disconnected";
 }
@@ -236,14 +290,13 @@ function stateForUuid(hasTarget, uuid, activeUuids, lastErrorKey) {
 function classifyError(stderr, exitCode) {
   var text = String(stderr || "");
   if (/No valid secrets/i.test(text)) return "no-valid-secrets";
-  if (/already exists|already added|duplicate/i.test(text)) return "already-exists";
-  if (/Unknown connection|No such connection|not found/i.test(text)) return "not-found";
   if (/NetworkManager is not running|NetworkManager unavailable|Could not connect.*NetworkManager/i.test(text)) return "nm-unavailable";
   if (/openvpn.*(missing|not installed|not available)|plugin.*missing|vpn.*service.*(missing|failed)/i.test(text)) return "plugin-missing";
+  if (/already exists|already added|duplicate/i.test(text)) return "already-exists";
+  if (/Unknown connection|No such connection|not found/i.test(text)) return "not-found";
   if (/Hint: use .*password.*|Secrets were required|ask.*secret|secret.*(requ|ask)/i.test(text)) return "no-valid-secrets";
-  if (/Login failed|authentication failed|AUTH_FAILED|auth failed|No valid secrets/i.test(text)) return "auth-failed";
-  if (/Error:.*import|invalid.*profile|could not.*read|No such file/i.test(text)) return "import-failed";
-  if (Number(exitCode) !== 0 && text.trim() === "") return "failed";
+  if (/Login failed|authentication failed|AUTH_FAILED|auth failed/i.test(text)) return "auth-failed";
+  if (/Error:.*import|failed to import|invalid.*profile|could not.*read|No such file/i.test(text)) return "import-failed";
   if (Number(exitCode) !== 0) return "failed";
   return "";
 }
@@ -256,7 +309,7 @@ var ERROR_MESSAGES = {
   "plugin-missing": "NetworkManager OpenVPN support is missing. Install “openvpn” and “networkmanager-openvpn”.",
   "auth-failed": "Authentication failed. Check username/password, then approve the AuthPoint push. No passwords were stored or logged.",
   "import-failed": "Import failed. Check the .ovpn file is readable, valid, and its referenced certificates/keys exist.",
-  "failed": "Operation failed. See details, without any passwords, in the panel log line."
+  "failed": "Operation failed. See the diagnostic detail shown here (no passwords are stored or logged)."
 };
 
 function errorMessage(key) {
@@ -292,6 +345,8 @@ if (typeof module !== "undefined" && module.exports) {
     connectTerminalCommand: connectTerminalCommand,
     connectTerminalArgv: connectTerminalArgv,
     parseConnectionList: parseConnectionList,
+    sameStringSet: sameStringSet,
+    sameConnectionList: sameConnectionList,
     detectImported: detectImported,
     parseImportStdout: parseImportStdout,
     parseVpnShow: parseVpnShow,
